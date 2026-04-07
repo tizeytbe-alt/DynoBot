@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Dino 🦖</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #f7f7f7; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    user-select: none; -webkit-user-select: none; touch-action: manipulation;
+    overscroll-behavior: none;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas { display: block; width: 100%; height: 100%; background: #f7f7f7; }
+  #hint {
+    position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    color: #555; font-size: 14px; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+  <div id="wrap"><canvas id="game"></canvas></div>
+  <div id="hint">Тап / Пробел — прыжок</div>
+
+<script>
+(() => {
+  const tg = window.Telegram?.WebApp;
+  if (tg) { tg.ready(); tg.expand(); }
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Логические размеры (фиксированная игровая система координат)
+  const W = 800, H = 300;
+  let dpr = 1;
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    const cssW = window.innerWidth;
+    const cssH = window.innerHeight;
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // Игровое состояние
+  const GROUND_Y = 250;
+  const GRAVITY = 1800;     // px/сек^2
+  const JUMP_V = -650;      // px/сек
+  let dino = { x: 60, y: GROUND_Y, vy: 0, w: 44, h: 47, ducking: false };
+  let obstacles = [];
+  let clouds = [];
+  let speed = 320;          // px/сек
+  let score = 0;
+  let hi = +(localStorage.getItem('dino_hi') || 0);
+  let gameOver = false;
+  let started = false;
+  let spawnTimer = 0;
+  let cloudTimer = 0;
+  let groundOffset = 0;
+
+  function reset() {
+    dino.y = GROUND_Y; dino.vy = 0;
+    obstacles = []; clouds = [];
+    speed = 320; score = 0;
+    spawnTimer = 0; cloudTimer = 0;
+    gameOver = false; started = true;
+  }
+
+  function jump() {
+    if (gameOver) { reset(); return; }
+    if (!started) { started = true; return; }
+    if (dino.y >= GROUND_Y) { dino.vy = JUMP_V; }
+  }
+
+  // Управление
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+  });
+  window.addEventListener('touchstart', (e) => { e.preventDefault(); jump(); }, { passive: false });
+  window.addEventListener('mousedown', jump);
+
+  function spawnObstacle() {
+    const types = [
+      { w: 17, h: 35 }, { w: 25, h: 50 }, { w: 40, h: 35 }
+    ];
+    const t = types[Math.floor(Math.random() * types.length)];
+    obstacles.push({ x: W + 20, y: GROUND_Y + 47 - t.h, w: t.w, h: t.h });
+  }
+
+  function spawnCloud() {
+    clouds.push({ x: W + 20, y: 30 + Math.random() * 80, w: 46, h: 14 });
+  }
+
+  // Отрисовка масштабирована под реальный размер canvas
+  function applyScale() {
+    const sx = canvas.width / W;
+    const sy = canvas.height / H;
+    const s = Math.min(sx, sy);
+    const offX = (canvas.width - W * s) / 2;
+    const offY = (canvas.height - H * s) / 2;
+    ctx.setTransform(s, 0, 0, s, offX, offY);
+  }
+
+  function drawDino() {
+    ctx.fillStyle = '#535353';
+    // тело
+    ctx.fillRect(dino.x, dino.y, dino.w, dino.h - 20);
+    // голова
+    ctx.fillRect(dino.x + 22, dino.y - 12, 22, 22);
+    // глаз
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(dino.x + 36, dino.y - 7, 4, 4);
+    // ноги
+    ctx.fillStyle = '#535353';
+    const legPhase = Math.floor(performance.now() / 100) % 2;
+    if (dino.y >= GROUND_Y) {
+      ctx.fillRect(dino.x + 4 + legPhase * 6, dino.y + dino.h - 20, 8, 14);
+      ctx.fillRect(dino.x + 22 - legPhase * 6, dino.y + dino.h - 20, 8, 14);
+    } else {
+      ctx.fillRect(dino.x + 4, dino.y + dino.h - 20, 8, 14);
+      ctx.fillRect(dino.x + 22, dino.y + dino.h - 20, 8, 14);
+    }
+  }
+
+  function drawGround() {
+    ctx.strokeStyle = '#535353';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND_Y + 50);
+    ctx.lineTo(W, GROUND_Y + 50);
+    ctx.stroke();
+    // точки
+    ctx.fillStyle = '#535353';
+    for (let i = 0; i < 30; i++) {
+      const x = ((i * 40) - groundOffset) % (W + 40);
+      ctx.fillRect(x, GROUND_Y + 56, 2, 2);
+    }
+  }
+
+  function drawCactus(o) {
+    ctx.fillStyle = '#535353';
+    ctx.fillRect(o.x, o.y, o.w, o.h);
+    ctx.fillRect(o.x - 4, o.y + 10, 4, 10);
+    ctx.fillRect(o.x + o.w, o.y + 6, 4, 10);
+  }
+
+  function drawCloud(c) {
+    ctx.fillStyle = '#c5c5c5';
+    ctx.fillRect(c.x, c.y, c.w, 6);
+    ctx.fillRect(c.x + 8, c.y - 6, 30, 6);
+    ctx.fillRect(c.x + 6, c.y + 6, 34, 4);
+  }
+
+  function collide(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x &&
+           a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // Главный цикл с фикс. таймстепом — независим от герцовки экрана
+  let last = performance.now();
+  let acc = 0;
+  const STEP = 1 / 120; // 120 Гц симуляция
+
+  function update(dt) {
+    if (!started || gameOver) return;
+    speed += 4 * dt;
+    score += dt * 10;
+
+    dino.vy += GRAVITY * dt;
+    dino.y += dino.vy * dt;
+    if (dino.y > GROUND_Y) { dino.y = GROUND_Y; dino.vy = 0; }
+
+    groundOffset = (groundOffset + speed * dt) % 40;
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnObstacle();
+      spawnTimer = 0.7 + Math.random() * 1.1 - Math.min(0.6, speed / 1500);
+    }
+    cloudTimer -= dt;
+    if (cloudTimer <= 0) { spawnCloud(); cloudTimer = 2 + Math.random() * 3; }
+
+    for (const o of obstacles) o.x -= speed * dt;
+    for (const c of clouds) c.x -= speed * 0.3 * dt;
+    obstacles = obstacles.filter(o => o.x + o.w > -10);
+    clouds = clouds.filter(c => c.x + c.w > -10);
+
+    const dinoBox = { x: dino.x + 4, y: dino.y - 12, w: dino.w - 8, h: dino.h + 4 };
+    for (const o of obstacles) {
+      if (collide(dinoBox, o)) {
+        gameOver = true;
+        if (score > hi) { hi = Math.floor(score); localStorage.setItem('dino_hi', hi); }
+      }
+    }
+  }
+
+  function render() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    applyScale();
+
+    // фон в игровой области
+    ctx.fillStyle = '#f7f7f7';
+    ctx.fillRect(0, 0, W, H);
+
+    for (const c of clouds) drawCloud(c);
+    drawGround();
+    for (const o of obstacles) drawCactus(o);
+    drawDino();
+
+    // счёт
+    ctx.fillStyle = '#535353';
+    ctx.font = 'bold 20px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('HI ' + String(Math.floor(hi)).padStart(5, '0') +
+                 '  ' + String(Math.floor(score)).padStart(5, '0'), W - 20, 30);
+
+    if (!started) {
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText('Тап чтобы начать', W / 2, H / 2);
+    }
+    if (gameOver) {
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 28px sans-serif';
+      ctx.fillText('G A M E   O V E R', W / 2, H / 2 - 10);
+      ctx.font = '18px sans-serif';
+      ctx.fillText('Тап для рестарта', W / 2, H / 2 + 20);
+    }
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    acc += dt;
+    while (acc >= STEP) { update(STEP); acc -= STEP; }
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
